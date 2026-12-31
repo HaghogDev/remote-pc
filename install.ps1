@@ -108,8 +108,11 @@ if (Test-Path "$Dest\config.json") {
 }
 
 Write-Host '== Готую файли для телефона'
-$net = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.HardwareInterface } |
+$nets = @(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' })
+$net = $nets | Where-Object { $_.NetAdapter.HardwareInterface } |
     Sort-Object { $_.NetAdapter.PhysicalMediaType -match '802\.11' } | Select-Object -First 1   # кабель важливіший за Wi-Fi
+# З увімкненим Hyper-V адресу має віртуальна карта, а не сама мережева.
+if (-not $net) { $net = $nets | Where-Object { $_.NetAdapter.InterfaceDescription -like 'Hyper-V*' } | Select-Object -First 1 }
 if (-not $net) { throw 'Не бачу домашньої мережі. Перевір кабель і запусти ще раз.' }
 $address = $net.IPv4Address | Select-Object -First 1
 $ipBytes = [Net.IPAddress]::Parse($address.IPAddress).GetAddressBytes()
@@ -119,7 +122,7 @@ for ($i = 0; $i -lt 4; $i++) {
 }
 $phone = [ordered]@{
     ip = $address.IPAddress; port = $port; mac = $net.NetAdapter.MacAddress.Replace('-', ':')
-    broadcast = $ipBytes -join '.'; secret = $secret
+    broadcast = $ipBytes -join '.'; prefix = [int]$address.PrefixLength; secret = $secret
 } | ConvertTo-Json
 [IO.File]::WriteAllText("$Dest\phone\pc.json", $phone, $utf8)
 Write-Host "   ПК: $($address.IPAddress), $($net.NetAdapter.MacAddress)"

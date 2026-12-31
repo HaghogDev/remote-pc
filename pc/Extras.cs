@@ -145,9 +145,10 @@ namespace PcBot
                 catch (SocketException) { }
                 catch (System.ComponentModel.Win32Exception e) { Program.Log("кабель: adb не запустився: " + e.Message); }
                 catch (UserError e) { Program.Log("кабель: " + e.Message); }
-                if (ready != null) { ready = null; Program.Log("кабель: зв'язок з adb зник, працюю через Wi-Fi"); }
-                // adb зараз не працює. Прокидаємось, коли щось під'єднали, і зрідка про всяк випадок.
-                plugged.WaitOne(TimeSpan.FromMinutes(5));
+                bool worked = ready != null;
+                if (worked) { ready = null; Program.Log("кабель: зв'язок з adb зник, працюю через Wi-Fi"); }
+                // Якщо adb просто перезапустили, пробуємо одразу. Інакше прокидаємось, коли щось під'єднали, і зрідка про всяк випадок.
+                if (!worked) plugged.WaitOne(TimeSpan.FromMinutes(5));
                 Thread.Sleep(4000);
             }
         }
@@ -360,19 +361,60 @@ namespace PcBot
                 Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), Environment.GetFolderPath(Environment.SpecialFolder.MyVideos) };
         }
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 4)]
+        struct FindData
+        {
+            public uint Attributes;
+            public long Created, Read, Written;
+            public uint SizeHigh, SizeLow, Tag, Reserved;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string Short;
+        }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr FindFirstFile(string path, out FindData data);
+        [DllImport("kernel32.dll")] static extern bool FindClose(IntPtr h);
+
+        // Посилання (junction, symlink) може вести куди завгодно. А от файли й папки OneDrive мають таку саму
+        // позначку ReparsePoint, хоч нікуди не ведуть, тому дивимося на її вид.
+        static bool IsLink(string path)
+        {
+            try { if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0) return false; }
+            catch (IOException) { return false; } // такого немає, про це скажуть далі
+            catch (UnauthorizedAccessException) { return true; }
+            FindData d;
+            IntPtr h = FindFirstFile(path.TrimEnd('\\'), out d);
+            if (h == new IntPtr(-1)) return true;
+            FindClose(h);
+            return (d.Tag & 0x20000000) != 0;
+        }
+
+        // Стандартної папки може не бути (тоді Windows повертає порожній шлях).
+        static IEnumerable<string> RealRoots()
+        {
+            return AllRoots().Where(r => !string.IsNullOrWhiteSpace(r)).Select(r => Path.GetFullPath(r).TrimEnd('\\'));
+        }
+
         public static bool Allowed(string path)
         {
-            string full = Path.GetFullPath(path).TrimEnd('\\') + "\\";
-            if (Directory.Exists(full) && (new DirectoryInfo(full).Attributes & FileAttributes.ReparsePoint) != 0
-                && !AllRoots().Any(r => string.Equals(Path.GetFullPath(r).TrimEnd('\\') + "\\", full, StringComparison.OrdinalIgnoreCase)))
-                return false; // папка-посилання може вести куди завгодно
-            return AllRoots().Any(r => full.StartsWith(Path.GetFullPath(r).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+            string full = Path.GetFullPath(path).TrimEnd('\\');
+            foreach (string root in RealRoots())
+            {
+                if (!(full + "\\").StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase)) continue;
+                string at = full;
+                while (at != null && at.Length > root.Length && !IsLink(at)) at = Path.GetDirectoryName(at);
+                if (at == null || at.Length <= root.Length) return true;
+            }
+            return false;
         }
 
         public static string Known(string key)
         {
             int i = Array.IndexOf(new[] { "downloads", "desktop", "pictures", "videos" }, key);
-            if (i >= 0) return AllRoots()[Math.Min(i, AllRoots().Length - 1)];
+            if (i >= 0)
+            {
+                string known = AllRoots()[Math.Min(i, AllRoots().Length - 1)];
+                if (string.IsNullOrWhiteSpace(known)) throw new UserError("на цьому ПК немає такої папки");
+                return known;
+            }
             return key == "documents" ? Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments) : null;
         }
 
@@ -398,20 +440,25 @@ namespace PcBot
             return stem + ext;
         }
 
+        static readonly object putting = new object();
+
         public static Reply Put(string name, byte[] data)
         {
             Directory.CreateDirectory(Inbox);
             name = CleanName(name);
             string path = Path.Combine(Inbox, name);
-            for (int i = 2; File.Exists(path); i++)
-                path = Path.Combine(Inbox, Path.GetFileNameWithoutExtension(name) + " (" + i + ")" + Path.GetExtension(name));
-            using (FileStream f = new FileStream(path, FileMode.CreateNew)) f.Write(data, 0, data.Length);
+            lock (putting) // фото з альбому приходять одночасно й з однаковою назвою
+            {
+                for (int i = 2; File.Exists(path); i++)
+                    path = Path.Combine(Inbox, Path.GetFileNameWithoutExtension(name) + " (" + i + ")" + Path.GetExtension(name));
+                using (FileStream f = new FileStream(path, FileMode.CreateNew)) f.Write(data, 0, data.Length);
+            }
             return new Reply().Set("name", Path.GetFileName(path));
         }
 
         public static Reply OpenSaved(string name, bool pin)
         {
-            string path = Path.Combine(Inbox, CleanName(name));
+            string path = Path.Combine(Inbox, Path.GetFileName(name ?? "")); // лише назва, без папок
             if (!File.Exists(path)) throw new UserError("цього файлу вже немає");
             if (pin) Program.RequireShell();
             else if (Risky(path)) return new Reply().Set("need_pin", true);
@@ -443,7 +490,7 @@ namespace PcBot
             List<FileInfo> found = new List<FileInfo>();
             Stopwatch clock = Stopwatch.StartNew();
             Queue<KeyValuePair<string, int>> dirs = new Queue<KeyValuePair<string, int>>();
-            foreach (string root in everywhere ? Drives() : AllRoots()) if (Directory.Exists(root)) dirs.Enqueue(new KeyValuePair<string, int>(root, 0));
+            foreach (string root in everywhere ? Drives() : RealRoots()) if (Directory.Exists(root)) dirs.Enqueue(new KeyValuePair<string, int>(root, 0));
             while (dirs.Count > 0 && clock.ElapsedMilliseconds < limit)
             {
                 KeyValuePair<string, int> d = dirs.Dequeue();
@@ -451,7 +498,8 @@ namespace PcBot
                 {
                     foreach (FileSystemInfo i in new DirectoryInfo(d.Key).EnumerateFileSystemInfos())
                     {
-                        if ((i.Attributes & (FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint)) != 0) continue;
+                        if ((i.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0) continue;
+                        if ((i.Attributes & FileAttributes.ReparsePoint) != 0 && IsLink(i.FullName)) continue;
                         FileInfo f = i as FileInfo;
                         if (f == null) { if (d.Value < depth && !i.FullName.Equals(windows, StringComparison.OrdinalIgnoreCase)) dirs.Enqueue(new KeyValuePair<string, int>(i.FullName, d.Value + 1)); continue; }
                         string low = f.Name.ToLowerInvariant();
@@ -521,6 +569,13 @@ namespace PcBot
         }
 
         static string VoiceDir { get { return Path.Combine(Program.dir, "voice"); } }
+
+        // Після збою чи вимкнення посеред звуку міг лишитися тимчасовий файл.
+        public static void CleanUp()
+        {
+            foreach (string d in new[] { Program.dir, VoiceDir }.Where(Directory.Exists))
+                foreach (string file in Directory.GetFiles(d, "sound-*")) File.Delete(file);
+        }
 
         static string Voice()
         {

@@ -19,7 +19,14 @@ namespace PcBot
         public static Reply Go(string path, List<string> names, bool up, bool exact, bool pin)
         {
             if (pin) Program.RequireShell();
-            string target = Start(path);
+            string target;
+            try { target = Start(path); }
+            catch (UserError)
+            {
+                // Відкриту папку вже видалили чи від'єднали: звичайні повідомлення боту мають працювати далі.
+                if (exact && names.Count > 0) return new Reply().Set("none", true);
+                throw;
+            }
             if (up)
             {
                 target = Path.GetDirectoryName(target.TrimEnd('\\'));
@@ -98,8 +105,10 @@ namespace PcBot
             string target = null;
             Sta(delegate
             {
-                dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-                target = shell.CreateShortcut(link).TargetPath;
+                // Не через WScript.Shell: він не читає ярликів з кирилицею в назві, якщо мова системи не українська.
+                dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                dynamic item = shell.NameSpace(Path.GetDirectoryName(link)).ParseName(Path.GetFileName(link));
+                if (item != null && item.IsLink) target = item.GetLink.Path;
             });
             return !string.IsNullOrEmpty(target) && Regex.IsMatch(target, @"^[A-Za-z]:\\") && Directory.Exists(target) ? target : link;
         }
@@ -155,6 +164,7 @@ namespace PcBot
             lock (one) Sta(delegate
             {
                 bool moved = false;
+                long shown = 0;
                 List<KeyValuePair<long, object>> now = Open();
                 object mine = now.Where(w => w.Key == ours).Select(w => w.Value).FirstOrDefault();
                 if (mine != null)
@@ -176,11 +186,14 @@ namespace PcBot
                         found = Open().Where(w => !before.Contains(w.Key) && Same(Where(w.Value), dir)).Select(w => w.Key).FirstOrDefault();
                         return found != 0;
                     }, 8000);
-                    if (found == 0) throw new UserError("вікно Провідника не з'явилося");
                     ours = found;
+                    // Windows може бути налаштовано відкривати папки вкладкою в уже наявному вікні. Знімаємо його, але своїм не вважаємо.
+                    if (found == 0) found = Open().Where(w => Same(Where(w.Value), dir)).Select(w => w.Key).FirstOrDefault();
+                    if (found == 0) throw new UserError("вікно Провідника не з'явилося");
+                    shown = found;
                     Thread.Sleep(700);
                 }
-                IntPtr h = new IntPtr(ours);
+                IntPtr h = new IntPtr(shown != 0 ? shown : ours);
                 if (IsIconic(h)) ShowWindow(h, 4); // розгортаємо без забирання фокусу
                 if (!Banner.FullscreenInFront())
                 {

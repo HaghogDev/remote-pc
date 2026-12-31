@@ -9,6 +9,8 @@ import getpass
 import hashlib
 import hmac
 import html
+import http.client
+import ipaddress
 import json
 import os
 import re
@@ -70,6 +72,10 @@ def write_json(path, data):
 
 # ------------------------------------------------------------------- Telegram
 
+class NoNetwork(OSError):
+    """Telegram так і не став доступним, писати користувачеві нікуди."""
+
+
 class TgError(Exception):
     def __init__(self, code, text, retry_after=0):
         super().__init__(f"{code}: {text}")
@@ -112,8 +118,14 @@ class Telegram:
 
     def download(self, file_id):
         path = self.call("getFile", file_id=file_id)["file_path"]
-        with urllib.request.urlopen(self.base.replace("/bot", "/file/bot", 1) + path, timeout=120) as r:
-            return r.read(DOWNLOAD_LIMIT + 1_000_000)
+        try:
+            with urllib.request.urlopen(self.base.replace("/bot", "/file/bot", 1) + path, timeout=120) as r:
+                data = r.read(DOWNLOAD_LIMIT + 1_000_000)
+                if r.length:  # зв'язок обірвався посередині, а read про це мовчить
+                    raise ConnectionError("файл завантажився не повністю")
+                return data
+        except http.client.HTTPException as e:
+            raise ConnectionError(type(e).__name__) from None
 
     def _post(self, method, body, ctype, timeout):
         req = urllib.request.Request(self.base + method, body, {"Content-Type": ctype})
@@ -121,10 +133,13 @@ class Telegram:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 self._sync(r.headers.get("Date"))
                 return json.load(r)["result"]
+        except (http.client.HTTPException, ValueError, KeyError, TypeError) as e:
+            # Обірвана відповідь або чужа сторінка замість Telegram: це збій мережі, а не помилка бота.
+            raise ConnectionError(type(e).__name__) from None
         except urllib.error.HTTPError as e:
             try:
                 info = json.loads(e.read())
-            except ValueError:
+            except (ValueError, OSError, http.client.HTTPException):
                 info = {}
             raise TgError(e.code, info.get("description", "помилка"),
                           info.get("parameters", {}).get("retry_after", 0)) from None
@@ -155,6 +170,7 @@ class Pc:
         self.key = conf["secret"].encode()
         self.broadcast = conf.get("broadcast", "255.255.255.255")
         self.home_ip = conf["ip"]
+        self.home = ipaddress.ip_network(f"{self.home_ip}/{conf.get('prefix', 24)}", strict=False)
         self.state = state
         self.last_scan = 0.0
         self.lock = threading.Lock()
@@ -168,7 +184,7 @@ class Pc:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             try:
                 s.connect((self.home_ip, 9))  # для UDP це лише вибір маршруту, нічого не надсилається
-                return s.getsockname()[0].rsplit(".", 1)[0] == self.home_ip.rsplit(".", 1)[0]
+                return ipaddress.ip_address(s.getsockname()[0]) in self.home
             except OSError:
                 return False
 
@@ -269,7 +285,7 @@ class Pc:
                     raise PcError("Відповідь не від твого ПК, я її відкинув.")
                 data = json.loads(head)
                 blob = f.read(data["size"])
-        except (TimeoutError, ConnectionError) as e:
+        except OSError as e:
             # Команда вже могла піти на ПК, тож повторювати її не можна.
             raise PcError("Зв'язок із ПК обірвався, не знаю, чи команда виконалась.") from e
         if hashlib.sha256(blob).hexdigest() != data["sha256"]:
@@ -360,7 +376,7 @@ def understand(text):
         return first.startswith(options)
 
     sound = bool(rest) and rest[0].startswith(("звук", "гучн"))
-    number = next((int(w) for w in words if w.isdigit()), None)
+    number = next((int(w) for w in words if w.isdecimal()), None)
 
     if starts("увімк", "ввімк", "включ", "вруб", "розбуд", "збуд"):
         if sound:
@@ -372,7 +388,7 @@ def understand(text):
         return ("close", tail) if rest else ("ask", "shutdown")
     if starts("перезавант", "ребут", "рестарт"):
         return ("ask", "restart") if not rest else None
-    if first in ("сон", "спати", "спать") or starts("присп", "засн", "усип"):
+    if first in ("сон", "спати", "спать", "засни", "засинай", "заснути") or starts("присп", "присип", "усип"):
         return "power", "sleep"
     if starts("заблок", "блокуй", "лок"):
         return "power", "lock"
@@ -413,7 +429,8 @@ HOUR, MINUTE = r"(?:год\w*|час\w*|г|h)", r"(?:хв\w*|мін\w*|мин\w*
 IN = re.compile(r"\bчерез\s+(?:(?P<half>пів\s?години|пів\s?годинки|полчаса)|(?P<h15>півтори\s+години|полтора\s+часа)"
                 rf"|(?:(?P<h>\d+(?:[.,]\d+)?)\s*)?{HOUR}\b(?:\s*(?:і|та|и)?\s*(?P<hm>\d+)\s*{MINUTE}\b)?"
                 rf"|(?:(?P<m>\d+)\s*)?{MINUTE}\b|(?P<s>\d+)\s*(?:сек\w*|с|s)\b)", re.I)
-AT = re.compile(r"\b(?:(?:о|об|в|у|на)\s+)?(?P<h>[01]?\d|2[0-3])[:.](?P<m>[0-5]\d)\b(?!\s*(?:год|хв|%))"
+AT = re.compile(r"(?:\b(?P<prep>о|об|в|у|на)\s+)?(?<![\w.:,])(?P<h>[01]?\d|2[0-3])(?P<sep>[:.])(?P<m>[0-5]\d)\b(?![.:]\d)(?!\s*(?:год|хв|%))"
+                r"(?:\s+(?P<part1>ранку|вечора|дня|ночі)\b)?"
                 r"|\b(?:о|об)\s+(?P<h2>[01]?\d|2[0-3])\b(?:\s+годин[іу])?(?:\s+(?P<part>ранку|вечора|дня|ночі)\b)?", re.I)
 DAILY = re.compile(r"\b(?:щодня|щоденно|кожен день|кожного дня)\b", re.I)
 TOMORROW = re.compile(r"\bзавтра\b", re.I)
@@ -435,14 +452,16 @@ def find_time(text, now):
         else:
             seconds = float((m["h"] or "1").replace(",", ".")) * 3600 + int(m["hm"] or 0) * 60
         return now + seconds, False, cut(text, m)
-    m = AT.search(text)
+    # «python 3.12» і «звіт 21.05» це не час: з крапкою він має стояти на початку, після «о» або поруч із «щодня»
+    m = next((m for m in AT.finditer(text) if m["sep"] != "." or m["prep"] or not m.start() or DAILY.search(text)), None)
     # «скажи вечеря о 19:00» треба сказати зараз, а «о 19:00 скажи вечеря» і «нагадай … о 19:00» це таймери
-    if not m or "://" in text or re.match(r"(скажи|озвуч|покажи|напиши)\b", text, re.I):
+    if not m or "://" in text or re.match(r"(скажи|озвуч|покажи|напиши|((дай|скинь|надішли)\s+)?(мені\s+)?файл\w*)\b", text, re.I):
         return None
     hour, minute = int(m["h"] or m["h2"]), int(m["m"] or 0)
-    if m["part"] and m["part"].lower() in ("вечора", "дня") and hour < 12:
+    part = (m["part1"] or m["part"] or "").lower()
+    if part in ("вечора", "дня") and hour < 12:
         hour += 12
-    if m["part"] and m["part"].lower() == "ночі" and hour == 12:
+    if part == "ночі" and hour == 12:
         hour = 0
     due = moment.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if TOMORROW.search(text) or due <= moment:
@@ -493,6 +512,8 @@ def understand_words(text):
     place = understand_place(text)
     if place:
         return "explore", place
+    if re.fullmatch(r"(?:зроби|дай|скинь|надішли)\s+(?:мені\s+)?(?:скрін|скрин)\w*\W*", text, re.I):
+        return "screen", None
     if CAMERA.fullmatch(text):
         return "camera", int(bool(re.search(r"передн|селфі|фронтал", text, re.I)))
     m = re.match(r"(скажи|озвуч)\s+(.+)", text, re.I | re.S)
@@ -597,6 +618,7 @@ MENU = {
 }
 ASK = {"shutdown": ("Вимкнути ПК? Незбережене в програмах пропаде.", "Так, вимкнути"),
        "restart": ("Перезавантажити ПК? Незбережене в програмах пропаде.", "Так, перезавантажити")}
+NO_WAKE = {"ask", "power", "close", "media", "mute", "unmute", "volume", "change"}  # заради цього ПК не будимо
 DONE = {"lock": "🔒 Заблоковано.", "sleep": "🌙 ПК засинає.", "abort": "Скасовано, ПК працює далі."}
 OFFLINE = "ПК не відповідає: він вимкнений, спить або стоїть на екрані входу Windows."
 
@@ -627,12 +649,13 @@ class Bot:
         self.pending = None          # (що зробити, коли запитали PIN)
         self.waking = threading.Lock()
         self.camera = threading.Lock()
+        self.uploads = threading.Semaphore(2)     # альбом із десяти фото не має зайняти весь зв'язок із ПК
         self.place, self.place_until = None, 0.0  # папка, відкрита в Провіднику
         self.place_locked = False                 # чи відкрито її через PIN
         self.choices, self.choices_id = [], 0
         self.files, self.files_id = [], 0
         self.files_query, self.files_everywhere = "", False
-        self.saved = {}
+        self.saved, self.unclosed = {}, {}
         self.timers = list(self.state.get("timers") or [])
         self.timers_changed = threading.Condition()
         self.events = EventServer(self.pc, int(pc_conf.get("phone_port", 8770)),
@@ -661,26 +684,21 @@ class Bot:
             except OSError:
                 wait = pause
             if time.monotonic() + wait > end:
-                raise OSError("немає мережі")
+                raise NoNetwork("немає мережі")
             time.sleep(wait)
             pause = min(pause * 2, 10)
 
     # --- прийом
 
     def run(self):
-        me = self.tg.call("getMe")
-        log("бот @" + me["username"], "працює")
-        self.tg.call("setMyCommands", commands=[
-            {"command": c, "description": d} for c, d in (
-                ("on", "Увімкнути ПК"), ("off", "Вимкнути ПК"), ("sleep", "Приспати ПК"),
-                ("restart", "Перезавантажити ПК"), ("lock", "Заблокувати екран"),
-                ("status", "Стан ПК"), ("apps", "Програми"), ("windows", "Відкриті вікна"),
-                ("screen", "Скриншот"), ("camera", "Камера телефона"), ("sound", "Звук"), ("cmd", "Команда PowerShell"),
-                ("timers", "Таймери"), ("files", "Файл із ПК"), ("explorer", "Провідник"), ("help", "Довідка"))])
+        # Таймерам інтернет не потрібен, тож вони починають працювати ще до зв'язку з Telegram.
         threading.Thread(target=self.timer_loop, daemon=True).start()
-        pause = 1
+        pause, ready = 1, False
         while True:
             try:
+                if not ready:
+                    self.introduce()
+                    ready = True
                 updates = self.tg.updates(self.state.get("offset") or 0)
                 pause = 1
             except TgError as e:
@@ -690,12 +708,23 @@ class Bot:
                 log("Telegram:", e)
                 time.sleep(max(e.retry_after, 5))
                 continue
-            except (OSError, ValueError) as e:
+            except OSError as e:
                 log("немає зв'язку з Telegram:", type(e).__name__)
                 time.sleep(pause)
                 pause = min(pause * 2, 15)
                 continue
             self.receive(updates)
+
+    def introduce(self):
+        me = self.tg.call("getMe")
+        log("бот @" + me["username"], "працює")
+        self.tg.call("setMyCommands", commands=[
+            {"command": c, "description": d} for c, d in (
+                ("on", "Увімкнути ПК"), ("off", "Вимкнути ПК"), ("sleep", "Приспати ПК"),
+                ("restart", "Перезавантажити ПК"), ("lock", "Заблокувати екран"),
+                ("status", "Стан ПК"), ("apps", "Програми"), ("windows", "Відкриті вікна"),
+                ("screen", "Скриншот"), ("camera", "Камера телефона"), ("sound", "Звук"), ("cmd", "Команда PowerShell"),
+                ("timers", "Таймери"), ("files", "Файл із ПК"), ("explorer", "Провідник"), ("help", "Довідка"))])
 
     def receive(self, updates):
         skipped = 0
@@ -724,10 +753,19 @@ class Bot:
                 self.say(OFFLINE, buttons([("🔌 Увімкнути", "wake")]))
             except PcError as e:
                 self.say(f"⚠️ {e}")
+            except NoNetwork:
+                raise
+            except TgError as e:
+                log("Telegram:", e)
+                self.say(f"⚠️ Telegram не прийняв відповідь ({e}).")
+            except OSError as e:
+                log("мережа:", type(e).__name__)
+                self.say("⚠️ Зв'язок обірвався, спробуй ще раз.")
+            except Exception as e:  # помилка в одній команді не має зупиняти бота
+                log("помилка:", type(e).__name__, e)
+                self.say("⚠️ Щось пішло не так. Подробиці: tail ~/pcbot/bot.log у Termux.")
         except (TgError, OSError) as e:
             log("не вдалося відповісти:", e if isinstance(e, TgError) else type(e).__name__)
-        except Exception as e:  # помилка в одній команді не має зупиняти бота
-            log("помилка:", type(e).__name__, e)
 
     def on_message(self, m):
         text = (m.get("text") or "").strip()
@@ -851,12 +889,22 @@ class Bot:
             return self.say("Такого я не вмію: надішли текст, файл, фото або голосове.")
         if (item.get("file_size") or 0) > DOWNLOAD_LIMIT:
             return self.say("Telegram віддає ботам файли лише до 20 МБ, а цей більший.")
-        self.pc.ask("ping", timeout=5)  # спершу переконуємось, що є куди передавати
-        data = self.tg.download(item["file_id"])
+        with self.uploads:
+            self.pc.ask("ping", timeout=5)  # спершу переконуємось, що є куди передавати
+            try:
+                data = self.tg.download(item["file_id"])
+            except (TgError, OSError) as e:
+                log("файл із Telegram:", type(e).__name__)
+                data = None
+            if data and voice:
+                r, _ = self.pc.ask("play", timeout=60, blob=data, ext="ogg")
+            elif data:
+                name = doc.get("file_name") or time.strftime("аудіо %Y-%m-%d %H-%M-%S.mp3" if m.get("audio") else "відео %Y-%m-%d %H-%M-%S.mp4")
+                r, _ = self.pc.ask("put_file", timeout=60, blob=data, name=name)
+        if not data:
+            return self.say("Не вдалося забрати це з Telegram, надішли ще раз.")
         if voice:
-            return self.play("ogg", data)
-        name = doc.get("file_name") or time.strftime("відео %Y-%m-%d %H-%M-%S.mp4")
-        r, _ = self.pc.ask("put_file", timeout=60, blob=data, name=name)
+            return self.say("🔈 Звучить на ПК, але звук там вимкнено." if r["muted"] else "🔊 Звучить на ПК.")
         key = secrets.token_hex(4)
         self.saved = dict([*self.saved.items()][-30:] + [(key, r["name"])])
         if re.match(r"відкр", m.get("caption") or "", re.I):
@@ -869,10 +917,6 @@ class Bot:
             self.say(f"«{name}» може щось запустити на ПК, тому потрібен PIN.")
             return self.with_pin(lambda: self.open_saved(name, done, pin=True))
         self.say(done)
-
-    def play(self, ext, data):
-        r, _ = self.pc.ask("play", timeout=60, blob=data, ext=ext)
-        self.say("🔈 Звучить на ПК, але звук там вимкнено." if r["muted"] else "🔊 Звучить на ПК.")
 
     def do_speak(self, text):
         r, _ = self.pc.ask("say", text=text)
@@ -1002,6 +1046,8 @@ class Bot:
             if t and delay:
                 t["due"] += delay
                 t["warned"] = False
+                if t["daily"]:  # відкладаємо лише цей раз, завтра знову у звичний час
+                    t["shift"] = t.get("shift", 0) + delay
             elif t:
                 self.timers.remove(t)
             self.save_timers()
@@ -1009,38 +1055,63 @@ class Bot:
             return self.say("Цього таймера вже немає.")
         self.say(f"⏰ Перенесено: {when(t['due'], time.time())}, {t['text']}" if delay else f"Прибрано: {t['text']}")
 
+    @staticmethod
+    def next_day(t, now):
+        """Переносить щоденний таймер на наступний раз у його звичний час."""
+        day = datetime.fromtimestamp(t["due"] - t.pop("shift", 0)) + timedelta(days=1)
+        while day.timestamp() <= now:
+            day += timedelta(days=1)
+        t["due"], t["warned"] = day.timestamp(), False
+
+    def skip_timer(self, timer_id):
+        now = time.time()
+        with self.timers_changed:
+            t = next((t for t in self.timers if t["id"] == timer_id and t["daily"]), None)
+            if t:
+                self.next_day(t, now)
+                self.save_timers()
+        self.say(f"Цього разу пропускаю. Далі {when(t['due'], now)}: {t['text']}" if t else "Цього таймера вже немає.")
+
     def timer_loop(self):
         while True:
-            fire, warn = [], []
-            with self.timers_changed:
-                now = time.time()
-                for t in list(self.timers):
-                    if t["due"] <= now:
-                        fire.append(dict(t))
-                        if t["daily"]:
-                            day = datetime.fromtimestamp(t["due"])
-                            while day.timestamp() <= now:
-                                day += timedelta(days=1)
-                            t["due"], t["warned"] = day.timestamp(), False
-                        else:
-                            self.timers.remove(t)
-                    elif not t["warned"] and t["due"] - now <= WARN_SECONDS:
-                        t["warned"] = True
-                        if parse(t["text"]) in (("ask", "shutdown"), ("ask", "restart"), ("power", "sleep")):
-                            warn.append(dict(t))
-                if fire or warn:
+            try:
+                self.timer_step()
+            except Exception as e:  # без цього один збій назавжди зупинив би всі таймери
+                log("таймери:", type(e).__name__, e)
+                time.sleep(5)
+
+    def timer_step(self):
+        fire, warn = [], []
+        with self.timers_changed:
+            now = time.time()
+            for t in list(self.timers):
+                if t["due"] <= now:
+                    fire.append(dict(t))
+                    if t["daily"]:
+                        self.next_day(t, now)
+                    else:
+                        self.timers.remove(t)
+                elif not t["warned"] and t["due"] - now <= WARN_SECONDS:
+                    t["warned"] = True
+                    if parse(t["text"]) in (("ask", "shutdown"), ("ask", "restart"), ("power", "sleep")):
+                        warn.append(dict(t))
+            if fire or warn:
+                try:
                     self.save_timers()  # спершу записуємо, потім виконуємо: після збою не повториться
-                else:
-                    ahead = [t["due"] - (0 if t["warned"] else WARN_SECONDS) - now for t in self.timers]
-                    self.timers_changed.wait(max(0.2, min([60, *ahead])) if ahead else None)
-            for t in fire:
-                self.pool.submit(self.guard, self.fire, t)
-            for t in warn:
-                self.pool.submit(self.guard, self.warn, t)
+                except OSError as e:  # пам'ять телефона переповнена, але сам таймер має спрацювати
+                    log("таймери не записано:", type(e).__name__)
+            else:
+                ahead = [t["due"] - (0 if t["warned"] else WARN_SECONDS) - now for t in self.timers]
+                self.timers_changed.wait(max(0.2, min([60, *ahead])) if ahead else None)
+        for t in fire:
+            self.pool.submit(self.guard, self.fire, t)
+        for t in warn:
+            self.pool.submit(self.guard, self.warn, t)
 
     def warn(self, t):
         self.say(f"⏰ Через {max(1, round((t['due'] - time.time()) / 60))} хв: {t['text']}",
-                 buttons([("Ще 30 хв", "tadd:" + t["id"]), ("Скасувати", "tdel:" + t["id"])]))
+                 buttons([("Ще 30 хв", "tadd:" + t["id"]),
+                          ("Не сьогодні", "tskip:" + t["id"]) if t["daily"] else ("Скасувати", "tdel:" + t["id"])]))
 
     def fire(self, t):
         if time.time() - t["due"] > LATE_SECONDS:
@@ -1053,7 +1124,7 @@ class Bot:
         try:
             self.perform(t["text"], by_timer=True)
         except PcOffline:
-            if parse(t["text"]) in (("ask", "shutdown"), ("power", "sleep")):
+            if (parse(t["text"]) or [""])[0] in NO_WAKE and not self.exact_name(t["text"]):
                 return self.say("ПК уже спить або вимкнений.")
             if self.wake_and_wait()[0] is None:
                 raise
@@ -1068,7 +1139,10 @@ class Bot:
         message = q.get("message") or {}
         kind, _, arg = data.partition(":")
         if kind == "yes":
-            self.tg.call("editMessageReplyMarkup", chat_id=self.owner, message_id=message["message_id"])
+            try:
+                self.tg.call("editMessageReplyMarkup", chat_id=self.owner, message_id=message["message_id"])
+            except TgError:
+                return  # кнопок уже немає: натиснули двічі
             if self.tg.now() - message.get("date", 0) > CONFIRM_SECONDS:
                 return self.say("Ця кнопка вже застаріла, повтори команду.")
             return self.do("power", arg)
@@ -1107,6 +1181,12 @@ class Bot:
             return self.open_saved(self.saved[arg], "Відкрив на ПК.")
         if kind == "tdel":
             return self.change_timer(arg)
+        if kind == "tskip":
+            return self.skip_timer(arg)
+        if kind == "killn":
+            if arg not in self.unclosed:
+                return self.say("Ця кнопка вже застаріла, повтори команду.")
+            return self.close_names(self.unclosed.pop(arg), True)
         if kind == "tadd":
             return self.change_timer(arg, 1800)
         if kind == "change":
@@ -1145,18 +1225,23 @@ class Bot:
 
     def wake_and_wait(self):
         """Повертає (за скільки секунд ПК відповів або None, чи вдалося надіслати сигнал)."""
-        begin, first_sent = time.monotonic(), None
+        begin, first_sent, trouble = time.monotonic(), None, None
         while True:
             now = time.monotonic()
             if first_sent is None and now - begin > NETWORK_SECONDS:
                 return None, False
             if first_sent is not None and now - first_sent > WAKE_SECONDS:
+                if trouble:
+                    raise trouble
                 return None, True
             if self.pc.wake() and first_sent is None:
                 first_sent = now
             time.sleep(3)
-            if first_sent is not None and self.pc.alive():
-                return time.monotonic() - begin, True
+            try:
+                if first_sent is not None and self.pc.alive():
+                    return time.monotonic() - begin, True
+            except PcError as e:  # ПК саме вмикається, і зв'язок ще рветься
+                trouble = e
 
     def do_status(self, _):
         s, _blob = self.pc.ask("status")
@@ -1236,11 +1321,18 @@ class Bot:
                 self.say(f"Не знайшов одного вікна «{query}», вибери сам." if windows else "Відкритих вікон немає.")
                 return self.do_windows(None) if windows else None
             names = hits
-        r, _ = self.pc.ask("close_names", names=names)
+        self.close_names(names)
+
+    def close_names(self, names, force=False):
+        r, _ = self.pc.ask("close_names", names=names, force=force)
         if not r["closed"] and not r["left"]:
             return self.say(f"{names[0]} і так не запущено.")
-        self.say(f"Закрито: {names[0]}" if not r["left"] else
-                 f"{names[0]} ще працює: питає про збереження або згорнувся в трей. Закрити зовсім: /windows")
+        if not r["left"] or force:
+            return self.say(f"Закрито: {names[0]}" if not r["left"] else f"Windows не дала закрити {names[0]}.")
+        key = secrets.token_hex(4)
+        self.unclosed = dict([*self.unclosed.items()][-10:] + [(key, names)])
+        self.say(f"{names[0]} ще працює: питає про збереження або згорнувся в трей.",
+                 buttons([("Закрити примусово", "killn:" + key)]))
 
     def do_screen(self, _):
         index, total = 0, 1
@@ -1315,8 +1407,8 @@ class Bot:
         self.pending = None
         try:
             self.tg.call("deleteMessage", chat_id=self.owner, message_id=m["message_id"])
-        except TgError:
-            pass
+        except (TgError, OSError):
+            self.say("Не зміг видалити повідомлення з PIN, видали його сам.")
         now = time.monotonic()
         if now < self.blocked_until or now - asked > CONFIRM_SECONDS:
             return self.say("Надто пізно, повтори команду.")

@@ -96,14 +96,14 @@ namespace PcBot
                 }
 
                 Log("запущено, порт " + port + (dry ? " (тестовий режим)" : ""));
-                Thread accept = NewThread(delegate { AcceptLoop(listener); });
-                accept.Start();
                 ui = new Control();
                 IntPtr handle = ui.Handle; // вікно-адресат створюється саме в цьому потоці
+                NewThread(delegate { AcceptLoop(listener); }).Start();
                 DeviceWindow devices = new DeviceWindow();
-                try { OldGsi.Remove(); }
+                try { OldGsi.Remove(); Sound.CleanUp(); }
                 catch (Exception e) { Log("прибирання: " + e.Message); }
-                Usb.Start(ReadConfig());
+                try { Usb.Start(ReadConfig()); }
+                catch (UserError e) { Log("кабель: " + e.Message); }
 
                 using (NotifyIcon tray = MakeTray())
                 {
@@ -218,18 +218,25 @@ namespace PcBot
                 if (!slots.Wait(0)) { client.Close(); continue; }
                 NewThread(delegate
                 {
-                    try { Serve(client); }
+                    Action after = null;
+                    try { after = Serve(client); }
                     catch (IOException) { }      // телефон від'єднався
                     catch (SocketException) { }
                     catch (Exception e) { Log("помилка: " + e); }
                     finally { client.Close(); slots.Release(); }
+                    if (after == null) return;
+                    // Звук чи сон тривають довго, тому місце для наступних запитів уже звільнено.
+                    Thread.Sleep(700);
+                    try { after(); }
+                    catch (Exception e) { Log("помилка: " + e); }
                 }).Start();
             }
         }
 
         // ПК дає одноразове число, телефон підписує ним запит спільним ключем.
         // Перехоплений запит повторити не вийде: наступне число буде іншим.
-        static void Serve(TcpClient client)
+        // Повертає те, що треба зробити вже після відповіді.
+        static Action Serve(TcpClient client)
         {
             client.NoDelay = true;
             client.ReceiveTimeout = 5000;
@@ -241,13 +248,13 @@ namespace PcBot
 
             BufferedStream input = new BufferedStream(net, 16384);
             string line = ReadLine(input);
-            if (line == null) return;
+            if (line == null) return null;
             int space = line.IndexOf(' ');
             string body = space > 0 ? line.Substring(space + 1) : "";
             if (space <= 0 || !SameText(line.Substring(0, space), Sign(Encoding.UTF8.GetBytes(nonce + "|Q|" + body))))
             {
                 Log("відхилено запит без правильного ключа від " + client.Client.RemoteEndPoint);
-                return;
+                return null;
             }
 
             Reply reply;
@@ -293,15 +300,14 @@ namespace PcBot
             Send(net, Encoding.UTF8.GetBytes(sig + " " + head + "\n"));
             if (reply.Blob.Length > 0) Send(net, reply.Blob);
             client.Client.Shutdown(SocketShutdown.Send);
-
-            if (reply.After != null)
-            {
-                Thread.Sleep(700);
-                reply.After();
-            }
+            return reply.After;
         }
 
-        internal static void Send(NetworkStream net, byte[] data) { net.Write(data, 0, data.Length); }
+        // Частинами, бо SendTimeout діє на кожну окремо: великий файл повільним Wi-Fi іде довше за нього.
+        internal static void Send(NetworkStream net, byte[] data)
+        {
+            for (int i = 0; i < data.Length; i += 65536) net.Write(data, i, Math.Min(65536, data.Length - i));
+        }
 
         internal static string ReadLine(Stream input)
         {
@@ -418,6 +424,7 @@ namespace PcBot
                 {
                     p.WaitForExit(5000);
                     if (p.HasExited && p.ExitCode == 1116) throw new UserError("немає чого скасовувати");
+                    if (p.HasExited && p.ExitCode == 1190) throw new UserError("ПК уже вимикається або перезавантажується");
                     if (p.HasExited && p.ExitCode != 0) throw new UserError("Windows відмовила, код " + p.ExitCode);
                 }
             }
@@ -579,19 +586,25 @@ namespace PcBot
             return new Reply().Set("closed", closed).Set("left", left);
         }
 
+        // Процес Провідника малює ще й панель завдань: закриваємо його вікна, а сам він має жити.
+        static bool IsShell(Process p) { return p.ProcessName.Equals("explorer", StringComparison.OrdinalIgnoreCase); }
+
         static int Close(List<Process> list, bool force)
         {
             if (dry) { Log("[тест] закрити " + list.Count + (force ? " примусово" : "")); return list.Count; }
+            HashSet<int> ask = new HashSet<int>();
             foreach (Process p in list)
             {
-                try { if (force) p.Kill(); else p.CloseMainWindow(); }
+                try { if (force && !IsShell(p)) p.Kill(); else ask.Add(p.Id); }
                 catch (InvalidOperationException) { }
                 catch (System.ComponentModel.Win32Exception e) { Log("закрити: " + e.Message); }
             }
+            if (ask.Count > 0) Native.CloseWindows(ask);
             int closed = 0;
             Stopwatch clock = Stopwatch.StartNew();
             foreach (Process p in list)
             {
+                if (IsShell(p)) { closed++; continue; }
                 try { if (p.WaitForExit((int)Math.Max(0, 5000 - clock.ElapsedMilliseconds))) closed++; }
                 catch (System.ComponentModel.Win32Exception) { }
             }
@@ -850,6 +863,30 @@ namespace PcBot
         }
 
         public static IntPtr Front() { return GetForegroundWindow(); }
+
+        delegate bool EnumProc(IntPtr h, IntPtr extra);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc each, IntPtr extra);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint what);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
+        [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int max);
+
+        // Просить закритися всі вікна програми, а не лише головне: у браузера їх може бути кілька.
+        public static void CloseWindows(HashSet<int> pids)
+        {
+            string[] shell = { "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd" };
+            EnumWindows(delegate(IntPtr h, IntPtr extra)
+            {
+                int pid;
+                GetWindowThreadProcessId(h, out pid);
+                if (!pids.Contains(pid) || !IsWindowVisible(h) || GetWindow(h, 4) != IntPtr.Zero) return true;
+                StringBuilder name = new StringBuilder(64);
+                GetClassName(h, name, name.Capacity);
+                if (!shell.Contains(name.ToString())) PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero);
+                return true;
+            }, IntPtr.Zero);
+        }
 
         public static string ActiveTitle()
         {
