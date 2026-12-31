@@ -1,0 +1,16 @@
+# Ключі та особисті файли
+config.json
+pc.json
+state.json
+phone.txt
+log.txt
+bot.log
+/commands.json
+*.bak
+*.tmp
+
+# Збирається або завантажується встановлювачем
+PcBot.exe
+/voice/
+sound-*
+__pycache__/

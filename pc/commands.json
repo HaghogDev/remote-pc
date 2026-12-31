@@ -1,0 +1,48 @@
+[
+  {
+    "id": "cs2",
+    "title": "🎮 CS2",
+    "words": ["кс", "кс2", "контра", "cs"],
+    "process": ["cs2"],
+    "steps": [
+      { "run": "steam://rungameid/730" }
+    ]
+  },
+  {
+    "id": "steam",
+    "title": "🕹 Steam",
+    "words": ["стім", "стим"],
+    "process": ["steam"],
+    "steps": [
+      { "run": "steam://open/main" }
+    ]
+  },
+  {
+    "id": "chrome",
+    "title": "🌐 Chrome",
+    "words": ["хром", "браузер"],
+    "process": ["chrome"],
+    "steps": [
+      { "run": "chrome.exe" }
+    ]
+  },
+  {
+    "id": "game-mode",
+    "title": "🔥 CS2 без Chrome",
+    "words": ["ігровий", "гра"],
+    "steps": [
+      { "close": "chrome" },
+      { "volume": 60 },
+      { "run": "steam://rungameid/730" }
+    ]
+  },
+  {
+    "id": "night",
+    "title": "🌙 Тихо і спати",
+    "words": ["добраніч", "ніч"],
+    "steps": [
+      { "volume": 20 },
+      { "power": "sleep" }
+    ]
+  }
+]
