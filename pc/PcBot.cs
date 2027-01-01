@@ -40,6 +40,7 @@ namespace PcBot
         public Dictionary<string, object> Data = new Dictionary<string, object>();
         public byte[] Blob = new byte[0];
         public Action After; // виконується вже після того, як відповідь пішла на телефон
+        public TcpClient Telegram; // з'єднання, яке після відповіді передаємо телефону
 
         public Reply Set(string key, object value) { Data[key] = value; return this; }
     }
@@ -53,16 +54,17 @@ namespace PcBot
         internal static string dir;
         internal static bool dry;
         static byte[] secret;
-        static bool allowShell;
+        static bool allowShell, signIn;
         internal static int port;
         internal static int phonePort;
         internal static Control ui; // через нього потоки просять показати вікно
         static readonly object logLock = new object();
-        static readonly SemaphoreSlim slots = new SemaphoreSlim(8);
+        static readonly SemaphoreSlim slots = new SemaphoreSlim(16);
 
         [STAThread]
         static int Main(string[] argv)
         {
+            if (Unlock.Handle(argv)) return 0;
             dir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
             string bind = "0.0.0.0";
             for (int i = 0; i < argv.Length; i++)
@@ -102,7 +104,7 @@ namespace PcBot
                 DeviceWindow devices = new DeviceWindow();
                 try { OldGsi.Remove(); Sound.CleanUp(); }
                 catch (Exception e) { Log("прибирання: " + e.Message); }
-                try { Usb.Start(ReadConfig()); }
+                try { Tunnel.Start(ReadConfig()); Usb.Start(ReadConfig()); }
                 catch (UserError e) { Log("кабель: " + e.Message); }
 
                 using (NotifyIcon tray = MakeTray())
@@ -158,6 +160,7 @@ namespace PcBot
             List<string> roots = Strings(c, "file_roots"); // свої папки для «дай файл» замість звичайних
             if (roots.Count > 0) Files.Roots = roots.ToArray();
             allowShell = c.ContainsKey("allow_shell") && c["allow_shell"] is bool && (bool)c["allow_shell"];
+            signIn = !c.ContainsKey("sign_in_after_shutdown") || Flag(c, "sign_in_after_shutdown");
         }
 
         // ---------------------------------------------------------------- трей
@@ -180,6 +183,7 @@ namespace PcBot
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Мої команди", null, delegate { OpenEditor(); });
             menu.Items.Add("Винятки", null, delegate { ExceptionsForm.Open(); });
+            menu.Items.Add("Розблокування з телефона", null, delegate { Unlock.OpenSetup(); });
             menu.Items.Add("Журнал", null, delegate { OpenInNotepad("log.txt"); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Вийти", null, delegate { Application.Exit(); });
@@ -275,7 +279,8 @@ namespace PcBot
                     using (SHA256 sha = SHA256.Create())
                         if (!SameText(Hex(sha.ComputeHash(blob)), Str(req, "sha256") ?? "")) throw new UserError("файл пошкодився в дорозі, надішли ще раз");
                 }
-                reply = Handle(cmd, req, blob);
+                IPAddress from = ((IPEndPoint)client.Client.RemoteEndPoint).Address;
+                reply = cmd == "telegram" ? new Reply { Telegram = Tunnel.Open(from) } : Handle(cmd, req, blob);
                 reply.Set("ok", true);
             }
             catch (UserError e)
@@ -297,9 +302,14 @@ namespace PcBot
             using (SHA256 sha = SHA256.Create()) reply.Set("sha256", Hex(sha.ComputeHash(reply.Blob)));
             string head = NewJson().Serialize(reply.Data);
             string sig = Sign(Encoding.UTF8.GetBytes(nonce + "|R|" + head));
-            Send(net, Encoding.UTF8.GetBytes(sig + " " + head + "\n"));
-            if (reply.Blob.Length > 0) Send(net, reply.Blob);
-            client.Client.Shutdown(SocketShutdown.Send);
+            try
+            {
+                Send(net, Encoding.UTF8.GetBytes(sig + " " + head + "\n"));
+                if (reply.Blob.Length > 0) Send(net, reply.Blob);
+                if (reply.Telegram != null) Tunnel.Relay(client, reply.Telegram);
+                else client.Client.Shutdown(SocketShutdown.Send);
+            }
+            finally { if (reply.Telegram != null) Tunnel.Close(reply.Telegram); }
             return reply.After;
         }
 
@@ -388,6 +398,7 @@ namespace PcBot
                 case "say": return Sound.Say(Str(a, "text"));
                 case "show": return Banner.Display(Str(a, "text"));
                 case "shell": return Shell(Str(a, "command"));
+                case "unlock": return Unlock.FromPhone();
                 case "lock":
                 case "sleep":
                 case "shutdown":
@@ -413,7 +424,10 @@ namespace PcBot
                     if (!Application.SetSuspendState(PowerState.Suspend, false, false)) Log("сон: Windows відмовила");
                 } };
             }
-            string args = action == "abort" ? "/a" : (action == "restart" ? "/r" : "/s") + " /t " + PowerDelaySeconds;
+            // /g і /sg: під час наступного запуску Windows сама ввійде й одразу заблокує екран.
+            // Без цього PcBot не запустився б, доки хтось не введе PIN.
+            string how = action == "restart" ? (signIn ? "/g" : "/r") : (signIn ? "/sg" : "/s");
+            string args = action == "abort" ? "/a" : how + " /t " + PowerDelaySeconds;
             if (dry) Log("[тест] shutdown.exe " + args);
             else
             {

@@ -225,6 +225,97 @@ namespace PcBot
         }
     }
 
+    // Інтернет для бота через кабель: пропускає телефон до Telegram і більше нікуди.
+    // Усередині йде TLS між ботом і Telegram, тож ні токена, ні повідомлень тут не видно.
+    static class Tunnel
+    {
+        const int MaxOpen = 8;
+        const int SilenceSeconds = 330; // довше за найдовший запит бота
+        static string host = "api.telegram.org";
+        static int port = 443;
+        static readonly List<TcpClient> open = new List<TcpClient>();
+        static bool asleep, told;
+
+        public static void Start(Dictionary<string, object> config)
+        {
+            if (!Program.dry) return; // іншу адресу можна задати лише в тестах
+            host = Program.Str(config, "telegram_host") ?? host;
+            port = Program.Num(config, "telegram_port", port);
+        }
+
+        public static TcpClient Open(IPAddress from)
+        {
+            if (!IPAddress.IsLoopback(from)) throw new UserError("інтернет для бота лише через кабель");
+            lock (open) if (asleep || open.Count >= MaxOpen) throw new UserError("зараз не можу з'єднати з Telegram");
+            TcpClient c = new TcpClient();
+            try
+            {
+                IAsyncResult wait = c.BeginConnect(host, port, null, null);
+                if (!wait.AsyncWaitHandle.WaitOne(6000)) throw new UserError("ПК не бачить Telegram");
+                c.EndConnect(wait);
+                c.NoDelay = true;
+                lock (open)
+                {
+                    if (asleep) throw new UserError("ПК засинає");
+                    open.Add(c);
+                    if (!told) Program.Log("кабель: бот виходить в інтернет через ПК");
+                    told = true;
+                }
+                return c;
+            }
+            catch (SocketException) { c.Close(); throw new UserError("ПК не бачить Telegram"); }
+            catch (UserError) { c.Close(); throw; }
+        }
+
+        // Працює, доки одна зі сторін не закінчить. Поки даних немає, обидва потоки сплять.
+        public static void Relay(TcpClient phone, TcpClient telegram)
+        {
+            phone.ReceiveTimeout = telegram.ReceiveTimeout = SilenceSeconds * 1000;
+            telegram.SendTimeout = 60000;
+            NetworkStream a = phone.GetStream(), b = telegram.GetStream();
+            Thread back = Program.NewThread(delegate
+            {
+                Pump(b, a);
+                // Лише кажемо телефону, що це все: повне закриття могло б обірвати ще не прочитане.
+                try { phone.Client.Shutdown(SocketShutdown.Send); }
+                catch (SocketException) { }
+                catch (ObjectDisposedException) { }
+            });
+            back.Start();
+            Pump(a, b);
+            telegram.Close();
+            back.Join();
+        }
+
+        static void Pump(NetworkStream from, NetworkStream to)
+        {
+            byte[] data = new byte[16384];
+            try
+            {
+                int n;
+                while ((n = from.Read(data, 0, data.Length)) > 0) to.Write(data, 0, n);
+            }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+        }
+
+        public static void Close(TcpClient telegram)
+        {
+            lock (open) open.Remove(telegram);
+            telegram.Close();
+        }
+
+        // Закриваємо все ще до сну, щоб бот одразу перейшов на Wi-Fi, а не чекав на ПК, який мовчить.
+        public static void Sleep(bool now)
+        {
+            lock (open)
+            {
+                asleep = now;
+                if (now) foreach (TcpClient c in open) c.Close();
+            }
+        }
+    }
+
     // Невидиме вікно, якому Windows каже про під'єднані пристрої та пробудження.
     class DeviceWindow : NativeWindow
     {
@@ -237,7 +328,10 @@ namespace PcBot
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == 0x219 || (m.Msg == 0x218 && (int)m.WParam == 0x12)) Usb.DevicesChanged();
+            int power = m.Msg == 0x218 ? (int)m.WParam : 0; // 4: засинаємо, 0x12: прокинулись
+            if (power == 4) Tunnel.Sleep(true);
+            if (power == 0x12) Tunnel.Sleep(false);
+            if (m.Msg == 0x219 || power == 0x12) Usb.DevicesChanged();
             base.WndProc(ref m);
         }
     }

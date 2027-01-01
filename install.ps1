@@ -65,6 +65,9 @@ if ($Uninstall) {
     if (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue) {
         Invoke-Admin "Remove-NetFirewallRule -DisplayName '$ruleName'"
     }
+    if (Test-Path "$env:ProgramFiles\PcBot\unlock.dat") {   # збережений PIN або пароль Windows
+        Invoke-Admin "Unregister-ScheduledTask -TaskName 'PcBot розблокування' -Confirm:`$false; Remove-Item `"`$env:ProgramFiles\PcBot`" -Recurse -Force"
+    }
     Write-Host "PcBot зупинено й прибрано з автозапуску. Папку $Dest можеш видалити сам."
     return
 }
@@ -80,10 +83,10 @@ if ($PSScriptRoot -ne (Resolve-Path $Dest).Path) {
 }
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { throw 'Немає .NET Framework 4.8. Потрібна 64-бітна Windows 10 або 11.' }
-$sources = 'PcBot', 'Editor', 'Extras', 'Explorer', 'Exceptions' | ForEach-Object { "$PSScriptRoot\pc\$_.cs" }
+$sources = 'PcBot', 'Editor', 'Extras', 'Explorer', 'Exceptions', 'Unlock' | ForEach-Object { "$PSScriptRoot\pc\$_.cs" }
 & $csc /nologo /codepage:65001 /utf8output /optimize+ /target:winexe /platform:x64 "/out:$exe" `
     /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll `
-    /r:System.Runtime.dll "/r:$(Split-Path $csc)\System.Runtime.InteropServices.WindowsRuntime.dll" `
+    /r:System.Security.dll /r:System.Runtime.dll "/r:$(Split-Path $csc)\System.Runtime.InteropServices.WindowsRuntime.dll" `
     "/r:$env:WINDIR\System32\WinMetadata\Windows.Foundation.winmd" "/r:$env:WINDIR\System32\WinMetadata\Windows.Media.winmd" $sources
 if ($LASTEXITCODE -ne 0) { throw 'Програма не зібралася.' }
 
@@ -141,8 +144,16 @@ if ($FilesOnly) { return }
 
 $adb = (Get-Process adb -ErrorAction SilentlyContinue | Select-Object -First 1).Path
 if (-not $adb) { $adb = (Get-Command adb -ErrorAction SilentlyContinue).Source }
-$ids = @()
-if ($adb) { $ids = @(& $adb devices | Select-Object -Skip 1 | Where-Object { $_ -match '^(\S+)\s+device\b' } | ForEach-Object { ($_ -split '\s+')[0] }) }
+function Get-Phones {
+    if ($adb) { & $adb devices | Select-Object -Skip 1 | Where-Object { $_ -match '^(\S+)\s+device\b' } | ForEach-Object { ($_ -split '\s+')[0] } }
+}
+$ids = @(Get-Phones)
+# Під час оновлення легко не помітити, що телефон саме від'єднано, і тоді на ньому лишився б старий бот.
+$known = (Get-Content "$Dest\config.json" -Raw -Encoding UTF8 | ConvertFrom-Json).phone_usb
+while (-not $PcOnly -and $adb -and $known -and $ids -notcontains $known) {
+    if ((Read-Host "   Телефон не на кабелі, бот на ньому не оновиться. Під'єднай його й натисни Enter, n = без телефона") -match '^[nн]') { break }
+    $ids = @(Get-Phones)
+}
 
 $copied = $false
 if (-not $PcOnly) {
@@ -164,6 +175,18 @@ if ($ours.Count -eq 1) {
     $config | Add-Member -NotePropertyName adb -NotePropertyValue $adb -Force
     [IO.File]::WriteAllText("$Dest\config.json", ($config | ConvertTo-Json -Depth 5), $utf8)
     Write-Host '== Телефон під''єднано кабелем: обмін ітиме через нього'
+}
+
+# Копію для розблокування змінює лише адміністратор, тож оновлюємо її окремо і тільки коли треба. Пароль лишається.
+$helper = Join-Path $env:ProgramFiles 'PcBot'
+if (Test-Path "$helper\unlock.dat") {
+    $version = [regex]::Match([IO.File]::ReadAllText("$PSScriptRoot\pc\Unlock.cs"), 'const int Version = (\d+)').Groups[1].Value
+    if ("$(Get-Content "$helper\unlock.version" -ErrorAction SilentlyContinue)".Trim() -ne $version) {
+        Write-Host '== Оновлюю розблокування з телефона (Windows попросить підтвердження)'
+        $from = $exe.Replace("'", "''")
+        Invoke-Admin "Copy-Item '$from' '$helper\PcBot.exe' -Force -ErrorAction Stop; Set-Content '$helper\unlock.version' '$version' -Encoding ascii"
+        if ("$(Get-Content "$helper\unlock.version" -ErrorAction SilentlyContinue)".Trim() -ne $version) { Write-Warning 'Розблокування не оновлено. Запусти install.ps1 ще раз і натисни «Так».' }
+    }
 }
 
 if (-not (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue)) {

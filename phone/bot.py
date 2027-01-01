@@ -17,13 +17,15 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -39,6 +41,7 @@ CONFIRM_SECONDS = 120       # скільки діє кнопка «Так, ви�
 WAKE_SECONDS = 150          # скільки чекаємо, поки ПК увімкнеться
 NETWORK_SECONDS = 600       # скільки чекаємо, поки на телефон повернеться Wi-Fi
 UNLOCK_SECONDS = 300        # скільки діє введений PIN
+LIST_PAUSE = 2              # пауза між командами, надісланими через кому
 BROWSE_SECONDS = 900        # скільки після останнього кроку назви папок ведуть далі
 OPEN_SECONDS = 3            # пауза перед скриншотом відкритого файлу
 CAMERA_SECONDS = 40         # зйомка зазвичай триває кілька секунд
@@ -46,6 +49,8 @@ MAX_TIMERS = 20
 WARN_SECONDS = 300          # за скільки попереджати, що таймер вимкне або присипить ПК
 LATE_SECONDS = 600          # таймер, що запізнився більше, не виконуємо
 DOWNLOAD_LIMIT = 20_000_000 # більших файлів Telegram ботам не віддає
+CABLE_RETRY = 30             # скільки не пробуємо шлях через ПК після невдачі
+DIRECT_SECONDS = 5          # скільки перевіряємо, чи дійде бот до Telegram без ПК
 PIN_TRIES = 5
 PIN_BLOCK_SECONDS = 900
 
@@ -82,13 +87,63 @@ class TgError(Exception):
         self.code, self.retry_after = code, retry_after
 
 
+class CableConnection(http.client.HTTPSConnection):
+    """З'єднання з Telegram через кабель та інтернет ПК, а коли так не виходить, звичайне через Wi-Fi."""
+
+    def __init__(self, host, tg, context, **kw):
+        super().__init__(host, context=context, **kw)
+        self.tg, self.tls = tg, context
+
+    def connect(self):
+        sock = self.tg.pc.telegram_socket()
+        if sock:
+            try:
+                sock.settimeout(10)
+                # Сертифікат Telegram перевіряємо тут, тож ПК бачить лише зашифроване.
+                self.sock = self.tls.wrap_socket(sock, server_hostname=self.host)
+                self.sock.settimeout(self.timeout)
+                return self.tg.went(True)
+            except OSError as e:
+                sock.close()
+                self.tg.pc.cable_after = time.monotonic() + CABLE_RETRY
+                log("Telegram через кабель:", type(e).__name__)
+        super().connect()
+        self.tg.went(False)
+
+
+class CableHandler(urllib.request.HTTPSHandler):
+    def __init__(self, tg):
+        self.tg, self.tls = tg, ssl.create_default_context()
+        super().__init__(context=self.tls)
+
+    def https_open(self, req):
+        return self.do_open(CableConnection, req, tg=self.tg, context=self.tls)
+
+
 class Telegram:
-    def __init__(self, token):
+    def __init__(self, token, pc=None):
         self.base = f"{API}/bot{token}/"
+        self.pc = pc
+        self.by_cable = None     # чи через ПК пішло останнє з'єднання
+        self.open = urllib.request.build_opener(CableHandler(self)).open if pc else urllib.request.urlopen
         self.clock_shift = 0.0   # наскільки годинник Telegram випереджає годинник телефона
 
     def now(self):
         return time.time() + self.clock_shift
+
+    def went(self, by_cable):
+        if by_cable != self.by_cable:
+            log("інтернет:", "через кабель і ПК" if by_cable else "через Wi-Fi")
+        self.by_cable = by_cable
+
+    def direct(self):
+        """Чи доступний Telegram без ПК."""
+        url = urllib.parse.urlsplit(API)
+        try:
+            socket.create_connection((url.hostname, url.port or 443), timeout=DIRECT_SECONDS).close()
+            return True
+        except OSError:
+            return False
 
     def call(self, method, timeout=20, **params):
         body = json.dumps(params).encode()
@@ -119,7 +174,7 @@ class Telegram:
     def download(self, file_id):
         path = self.call("getFile", file_id=file_id)["file_path"]
         try:
-            with urllib.request.urlopen(self.base.replace("/bot", "/file/bot", 1) + path, timeout=120) as r:
+            with self.open(self.base.replace("/bot", "/file/bot", 1) + path, timeout=120) as r:
                 data = r.read(DOWNLOAD_LIMIT + 1_000_000)
                 if r.length:  # зв'язок обірвався посередині, а read про це мовчить
                     raise ConnectionError("файл завантажився не повністю")
@@ -130,7 +185,7 @@ class Telegram:
     def _post(self, method, body, ctype, timeout):
         req = urllib.request.Request(self.base + method, body, {"Content-Type": ctype})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with self.open(req, timeout=timeout) as r:
                 self._sync(r.headers.get("Date"))
                 return json.load(r)["result"]
         except (http.client.HTTPException, ValueError, KeyError, TypeError) as e:
@@ -167,6 +222,7 @@ class Pc:
         self.port = int(conf["port"])
         self.usb_port = int(conf.get("usb_port", 8774))
         self.by_cable = False  # чи пройшов останній запит кабелем
+        self.cable_after = 0.0  # раніше цього часу шлях до Telegram через ПК не пробуємо
         self.key = conf["secret"].encode()
         self.broadcast = conf.get("broadcast", "255.255.255.255")
         self.home_ip = conf["ip"]
@@ -230,6 +286,32 @@ class Pc:
             if not found:
                 raise
             return self._talk(found, cmd, args, timeout, blob=blob)
+
+    def telegram_socket(self):
+        """З'єднання з Telegram через кабель та інтернет ПК. None, якщо такого шляху зараз немає."""
+        if time.monotonic() < self.cable_after:
+            return None
+        try:
+            sock = socket.create_connection(("127.0.0.1", self.usb_port), timeout=1)
+        except OSError:
+            return None  # кабелю немає
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(2.5)
+            with sock.makefile("rb", 0) as f:  # без буфера: далі цим сокетом говоритиме вже Telegram
+                hello = f.readline(200).split()
+                if len(hello) == 2 and hello[0] == b"PCBOT1":
+                    body = b'{"cmd": "telegram"}'
+                    sock.sendall(self._sign(hello[1], b"|Q|", body) + b" " + body + b"\n")
+                    sock.settimeout(10)
+                    sig, _, head = f.readline(20000).rstrip(b"\n").partition(b" ")
+                    if hmac.compare_digest(sig, self._sign(hello[1], b"|R|", head)) and json.loads(head)["ok"]:
+                        return sock
+        except (OSError, ValueError, KeyError):
+            pass  # ПК спить, а кабель лишився під'єднаним
+        sock.close()
+        self.cable_after = time.monotonic() + CABLE_RETRY
+        return None
 
     def _find(self):
         """Роутер міг дати ПК іншу адресу: шукаємо його в домашній мережі за ключем."""
@@ -390,6 +472,8 @@ def understand(text):
         return ("ask", "restart") if not rest else None
     if first in ("сон", "спати", "спать", "засни", "засинай", "заснути") or starts("присп", "присип", "усип"):
         return "power", "sleep"
+    if starts("розблок", "разблок", "відблок", "анлок", "unlock"):
+        return "unlock", None
     if starts("заблок", "блокуй", "лок"):
         return "power", "lock"
     if starts("скрін", "скрин"):
@@ -592,11 +676,44 @@ def match(commands, query, loose=True):
     return []
 
 
+def related(commands, text):
+    """«рез розтягнутий» → кнопка зі словом «розтяг». Лише для списків, де намір зрозумілий із сусідніх команд."""
+    words = simple(text).split()
+    return [c for c in commands if any(len(n) >= 5 and any(w.startswith(n) for w in words) for n in map(simple, c["words"]))]
+
+
+SEPARATOR = re.compile(r"\s*[,;\n]+\s*(?:(?:і|й|та|а|потім|тоді)\s+)*|\s+(?P<and>(?:а\s+)?(?:і|й|та|потім)(?:\s+потім)?)\s+", re.I)
+WHOLE_TEXT = {"speak", "show", "url", "files"}  # кома після них належить самому тексту
+
+
+def split_list(text, is_name):
+    """«розтяг, кс і заблокуй» → ["розтяг", "кс", "заблокуй"]. is_name каже, чи це точна назва кнопки."""
+    parts, start = [], 0
+    for m in SEPARATOR.finditer(text):
+        part, after = text[start:m.start()], SEPARATOR.split(text[m.end():], maxsplit=1)[0]
+        action = parse(part)
+        if action and action[0] in WHOLE_TEXT:
+            break
+        # «закрий хром і стім» це одна команда, а «запусти кс і заблокуй» дві
+        if m["and"] and not parse(after) and (action and action[0] == "close" or not is_name(after)):
+            continue
+        parts.append(part)
+        start = m.end()
+    parts.append(text[start:])
+    result = []
+    for part in (p.strip(" .!") for p in parts):
+        if all(w in FILLER for w in words_of(part)):  # «звук 40, будь ласка»
+            continue
+        closing = result and (parse(result[-1]) or [""])[0] == "close"
+        result.append("закрий " + part if closing and not parse(part) else part)
+    return result
+
+
 # ------------------------------------------------------------------------ бот
 
 HELP = """Пиши звичайними словами або тисни кнопки.
 
-<b>Живлення:</b> увімкни пк, вимкни пк, перезавантаж, сон, заблокуй, скасуй
+<b>Живлення:</b> увімкни пк, вимкни пк, перезавантаж, сон, заблокуй, розблокуй (через PIN), скасуй
 <b>Програми:</b> просто назва (кс, хром), закрий хром, програми, вікна
 <b>Звук:</b> звук 40, тихіше, гучніше, вимкни звук, пауза, далі
 <b>Таймери:</b> сон через 40 хв, вимкни пк о 23:30, щодня о 8:00 увімкни пк, нагадай через 20 хв про чай, таймери
@@ -605,6 +722,7 @@ HELP = """Пиши звичайними словами або тисни кно�
 <b>Голос і екран:</b> скажи вечеря готова, покажи я скоро буду. Голосове програю на ПК
 <b>Камера старого телефона:</b> покажи кімнату, передня камера
 <b>Інше:</b> скриншот, стан
+<b>Кілька команд разом:</b> увімкни пк, кс і заблокуй
 
 <b>Будь-яка команда PowerShell:</b> /cmd Get-Date
 Бот попросить PIN і запам'ятає його на 5 хвилин.
@@ -620,6 +738,8 @@ ASK = {"shutdown": ("Вимкнути ПК? Незбережене в прогр
        "restart": ("Перезавантажити ПК? Незбережене в програмах пропаде.", "Так, перезавантажити")}
 NO_WAKE = {"ask", "power", "close", "media", "mute", "unmute", "volume", "change"}  # заради цього ПК не будимо
 DONE = {"lock": "🔒 Заблоковано.", "sleep": "🌙 ПК засинає.", "abort": "Скасовано, ПК працює далі."}
+CUT_OFF = ("⚠️ Wi-Fi на телефоні зараз не працює, інтернет у мене лише через ПК. Без нього я замовкну "
+           "й не зможу його ввімкнути, доки Wi-Fi не повернеться.")
 OFFLINE = "ПК не відповідає: він вимкнений, спить або стоїть на екрані входу Windows."
 
 
@@ -637,11 +757,11 @@ def gib(n):
 
 class Bot:
     def __init__(self, conf, pc_conf):
-        self.tg = Telegram(conf["token"])
         self.owner = conf["owner"]
         self.pin = conf["pin"]
         self.state = State(STATE)
         self.pc = Pc(pc_conf, self.state)
+        self.tg = Telegram(conf["token"], self.pc)
         self.pool = ThreadPoolExecutor(16)  # відповіді можуть довго чекати на мережу
         self.windows, self.windows_id = [], 0
         self.unlocked_until = self.blocked_until = 0.0
@@ -790,6 +910,16 @@ class Bot:
 
     def perform(self, text, by_timer=False):
         """Виконує текст. False, якщо його не зрозуміло."""
+        if not text.startswith("/") and not self.exact_name(text):
+            steps, unknown = self.plan(text)
+            if unknown:
+                self.say(f"Не зрозумів «{unknown}», тому нічого зі списку не виконував. Назви кнопок: програми")
+                return True
+            if steps:
+                # PIN питаємо один раз на початку, щоб список не зупинився посередині.
+                start = lambda: self.run_list(steps, by_timer)
+                self.with_pin(start) if any(s[1][0] == "unlock" for s in steps) else start()
+                return True
         action = parse(text)
         # Назва кнопки сама по собі теж запускає її, і точна назва важливіша за слова бота.
         if not text.startswith("/") and simple(text) and (not action or self.exact_name(text)):
@@ -802,10 +932,60 @@ class Bot:
                 return True
         if not action:
             return False
-        if by_timer and action[0] == "ask":  # підтвердити нікому, але лишаються 30 секунд на «Скасувати»
-            action = ("power", action[1])
+        if by_timer and action[0] in ("ask", "power"):  # підтвердити нікому, але лишаються 30 секунд на «Скасувати»
+            self.power(action[1])
+            return True
         self.do(*action)
         return True
+
+    def plan(self, text):
+        """Розбирає кілька команд в одному повідомленні: ([(текст, дія)], незрозуміла частина)."""
+        parts = split_list(text, self.exact_name)
+        if len(parts) < 2:
+            return [], None
+        try:
+            commands = self.commands()
+        except PcOffline:  # список може починатися з «увімкни пк»
+            commands = self.state.get("commands") or []
+        steps, unknown = [], None
+        for part in parts:
+            action = parse(part)
+            if not action or action[0] == "run" or self.exact_name(part):
+                name = action[1] if action and action[0] == "run" and not self.exact_name(part) else part
+                found = match(commands, name, loose=bool(action)) or related(commands, name)
+                action = ("launch", found[0]["id"]) if len(found) == 1 else None
+            if action:
+                steps.append((part, action))
+            else:
+                unknown = unknown or part
+        return (steps, unknown) if steps else ([], None)
+
+    def run_list(self, steps, by_timer=False):
+        for i, (part, (kind, arg)) in enumerate(steps):
+            if i:
+                time.sleep(LIST_PAUSE)
+            try:
+                if kind == "launch":
+                    done = self.launch(arg)
+                elif kind == "unlock":
+                    done = self.unlock()
+                elif by_timer and kind in ("ask", "power"):
+                    done = self.power(arg)
+                else:
+                    done = self.do(kind, arg)
+            except (PcOffline, PcError):
+                if i:
+                    self.say(f"Зупинився на «{part}».")
+                raise
+            if done is False:
+                return self.say(f"Зупинився на «{part}», далі не виконував.") if i + 1 < len(steps) else None
+
+    def unlock(self):
+        r, _ = self.pc.ask("unlock", timeout=45)
+        self.say("Екран і так розблоковано." if r.get("already") else "🔓 Розблоковано. Коли закінчиш, напиши: заблокуй")
+
+    def do_unlock(self, _):
+        self.with_pin(self.unlock)
 
     # --- Провідник
 
@@ -1017,7 +1197,12 @@ class Bot:
         reminder = re.match(r"нагадай(?:\s+мені)?(?:\s+про)?\s*(.*)", text, re.I | re.S)
         if text.startswith("/"):
             return self.say("Команди зі скісною рискою таймером не запускаю.")
-        if not reminder and not self.exact_name(text) and not parse(text) and not self.by_name(text):
+        steps, unknown = ([], None) if reminder or self.exact_name(text) else self.plan(text)
+        if unknown:
+            return self.say(f"Час зрозумів, а що таке «{unknown}», ні.")
+        if not reminder and (parse(text) or [""])[0] == "unlock" or any(s[1][0] == "unlock" for s in steps):
+            return self.say("Розблоковувати за таймером не вмію: для цього щоразу потрібен PIN.")
+        if not reminder and not steps and not self.exact_name(text) and not parse(text) and not self.by_name(text):
             return self.say(f"Час зрозумів, а що таке «{text}», ні. Приклади: сон через 40 хв, о 20:00 грати")
         now = time.time()
         if due - now > 7 * 86400:
@@ -1145,7 +1330,7 @@ class Bot:
                 return  # кнопок уже немає: натиснули двічі
             if self.tg.now() - message.get("date", 0) > CONFIRM_SECONDS:
                 return self.say("Ця кнопка вже застаріла, повтори команду.")
-            return self.do("power", arg)
+            return self.power(arg)
         if kind == "no":
             return self.tg.call("editMessageText", chat_id=self.owner, message_id=message["message_id"],
                                 text="Гаразд, нічого не роблю.")
@@ -1197,7 +1382,7 @@ class Bot:
     # --- дії
 
     def do(self, action, arg=None):
-        getattr(self, "do_" + action)(arg)
+        return getattr(self, "do_" + action)(arg)
 
     def do_help(self, _):
         self.say(HELP, MENU, True)
@@ -1206,7 +1391,8 @@ class Bot:
         if self.pc.alive():
             return self.say("ПК уже ввімкнений.", MENU)
         if not self.waking.acquire(blocking=False):
-            return self.say("Уже вмикаю, зачекай.")
+            self.say("Уже вмикаю, зачекай.")
+            return False
         try:
             # Вмикаємо окремо від листування: сигнал має піти, навіть якщо Telegram не відповідає.
             waking = self.pool.submit(self.wake_and_wait)
@@ -1220,6 +1406,7 @@ class Bot:
             else:
                 self.say("Не зміг увімкнути ПК: телефон був без домашнього Wi-Fi. Спробуй ще раз.",
                          buttons([("🔌 Увімкнути", "wake")]))
+            return seconds is not None
         finally:
             self.waking.release()
 
@@ -1253,6 +1440,7 @@ class Bot:
         if s.get("volume") is not None:
             lines.append(f"Звук: {s['volume']}%" + (", вимкнено" if s["muted"] else ""))
         lines.append("Зв'язок: " + ("кабель" if self.pc.by_cable else "Wi-Fi"))
+        lines.append("Інтернет бота: " + ("через ПК" if self.tg.by_cable else "Wi-Fi телефона"))
         if s["locked"]:
             lines.append("Екран заблоковано")
         elif s["active"]:
@@ -1374,11 +1562,27 @@ class Bot:
             [("🔒 Заблокувати", "power:lock"), ("🔄 Перезавантажити", "ask:restart")],
             [("⏻ Вимкнути", "ask:shutdown")]))
 
+    def cut_off(self):
+        """Чи лишиться бот без інтернету, коли ПК засне."""
+        if not self.tg.by_cable:
+            return False
+        try:
+            return not self.pool.submit(self.tg.direct).result(DIRECT_SECONDS + 1)
+        except FutureTimeout:
+            return True
+
     def do_ask(self, action):
         question, yes = ASK[action]
+        if self.cut_off():
+            question += "\n\n" + CUT_OFF
         self.say(question, buttons([(yes, "yes:" + action), ("Ні", "no")]))
 
     def do_power(self, action):
+        if action == "sleep" and self.cut_off():
+            return self.say("Приспати ПК?\n\n" + CUT_OFF, buttons([("Так, приспати", "yes:sleep"), ("Ні", "no")]))
+        self.power(action)
+
+    def power(self, action):
         r, _ = self.pc.ask(action)
         if action in DONE:
             return self.say(DONE[action])
@@ -1440,11 +1644,12 @@ def setup():
     pc_conf = read_json(PC_FILE)
     if not pc_conf:
         sys.exit("Немає pc.json. Спершу запусти install.ps1 на ПК.")
+    pc = Pc(pc_conf, State(STATE))
 
     print("\n1) Встав токен від @BotFather і натисни Enter (він не показується на екрані).")
     while True:
         token = getpass.getpass("Токен: ").strip()
-        tg = Telegram(token)
+        tg = Telegram(token, pc)
         if not re.fullmatch(r"\d+:[\w-]{30,}", token):
             print("Це не схоже на токен. Він виглядає як 123456:ABC...")
             continue
